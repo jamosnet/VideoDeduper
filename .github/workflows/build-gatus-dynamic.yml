@@ -1,7 +1,7 @@
 name: Build Patched Gatus
 
 on:
-  workflow_dispatch: # 支持网页手动点击运行
+  workflow_dispatch:
 
 jobs:
   build:
@@ -22,36 +22,36 @@ jobs:
 
       - name: 执行前端补丁 (将等高条改成动态高度延迟柱)
         run: |
-          python3 -c '
+          python3 - << 'EOF'
           import re
 
-          # 1. 修改 Result.vue 组件，将固定高度 h-7 替换为根据 duration 动态计算的高度
+          # 1. 修改 Result.vue 组件
           path = "web/src/components/Result.vue"
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          # 动态计算高度逻辑：最低保底 20% 高度（避免看不清），最高 100%（以 1000ms 为满格基准，可自适应）
-          # 同时父级加上 items-end 保证柱子底部对齐
+          # 将固定高度 h-7 替换为最大高度限制 max-h-7，并注入动态高度计算
+          # 规则：最低保底 20% 高度（防 0ms 缩成一条缝看不清），超过 500ms 满格 100%
           content = content.replace("h-7", "max-h-7")
-          content = re.sub(
-              r"(:class=\"\[[^\]]+\]\")",
-              r'\1 :style="{ height: Math.min(100, Math.max(20, (result.duration / 1000000) / 5)) + \"%\" }"',
-              content
-          )
+          dynamic_style = ':style="{ height: Math.min(100, Math.max(20, (result.duration / 1000000) / 5)) + \'%\' }"'
+          
+          # 在 :class 之后插入 :style 属性
+          content = re.sub(r'(:class="[^"]+")', r'\1 ' + dynamic_style, content, count=1)
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
 
-          # 2. 确保父容器是底部对齐 (flex items-end)，让柱状图整齐地从底部往上长
+          # 2. 确保父级容器底部对齐，让矮柱子稳稳贴在底线向上长
           parent_path = "web/src/components/Endpoint.vue"
           with open(parent_path, "r", encoding="utf-8") as f:
               p_content = f.read()
+
           p_content = p_content.replace("items-center", "items-end")
           with open(parent_path, "w", encoding="utf-8") as f:
               f.write(p_content)
 
-          print("=== 补丁注入成功 ===")
-          '
+          print(">>> 补丁注入成功！")
+          EOF
 
       - name: 编译前端与后端 arm64 二进制
         run: |
