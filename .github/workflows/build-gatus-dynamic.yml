@@ -20,45 +20,58 @@ jobs:
         with:
           go-version: '1.23'
 
-      - name: 执行前端补丁 (将等高条改成动态高度延迟柱)
+      - name: 执行前端智能补丁 (将等高条改成动态高度延迟柱)
         run: |
           python3 - << 'EOF'
-          import re
+          import os, re
 
-          # 1. 修改 Result.vue 组件
-          path = "web/src/components/Result.vue"
-          with open(path, "r", encoding="utf-8") as f:
-              content = f.read()
+          # Gatus 的 Vue 前端源码实际位于 web/app/src 目录
+          target_files = []
+          for root, _, files in os.walk("web/app/src"):
+              for f in files:
+                  if f.endswith(".vue"):
+                      fp = os.path.join(root, f)
+                      with open(fp, "r", encoding="utf-8") as file:
+                          c = file.read()
+                      if "results" in c and ("duration" in c or "success" in c):
+                          target_files.append(fp)
 
-          # 将固定高度 h-7 替换为最大高度限制 max-h-7，并注入动态高度计算
-          # 规则：最低保底 20% 高度（防 0ms 缩成一条缝看不清），超过 500ms 满格 100%
-          content = content.replace("h-7", "max-h-7")
-          dynamic_style = ':style="{ height: Math.min(100, Math.max(20, (result.duration / 1000000) / 5)) + \'%\' }"'
-          
-          # 在 :class 之后插入 :style 属性
-          content = re.sub(r'(:class="[^"]+")', r'\1 ' + dynamic_style, content, count=1)
+          print("找到的候选组件:", target_files)
 
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(content)
+          for p in target_files:
+              with open(p, "r", encoding="utf-8") as file:
+                  content = file.read()
 
-          # 2. 确保父级容器底部对齐，让矮柱子稳稳贴在底线向上长
-          parent_path = "web/src/components/Endpoint.vue"
-          with open(parent_path, "r", encoding="utf-8") as f:
-              p_content = f.read()
+              # 1. 确保父容器是底部对齐 (items-end)，这样柱子从底部往上长
+              content = content.replace("items-center", "items-end")
 
-          p_content = p_content.replace("items-center", "items-end")
-          with open(parent_path, "w", encoding="utf-8") as f:
-              f.write(p_content)
+              # 2. 匹配包含 result 循环或样式为固定高度的方块
+              # 动态高度计算：最低保底 15%（避免看不清），按耗时(ms)动态缩放，最高 100%
+              style_inject = ':style="{ height: Math.min(100, Math.max(15, Math.round((result.duration / 1000000) / 4))) + \'%\' }"'
 
-          print(">>> 补丁注入成功！")
+              # 查找带有 h-5, h-6, h-7 或 h-8 的元素并替换
+              def replace_height(match):
+                  tag = match.group(0)
+                  if "result" in tag or "duration" in tag:
+                      tag = re.sub(r'\bh-([0-9]+)\b', r'max-h-\1 h-full', tag)
+                      if ":style" not in tag:
+                          tag = tag.rstrip(">") + " " + style_inject + ">"
+                  return tag
+
+              # 处理带标签的情况
+              content = re.sub(r'<[a-zA-Z0-9_-]+[^>]*\bh-[0-9]+\b[^>]*>', replace_height, content)
+
+              with open(p, "w", encoding="utf-8") as file:
+                  file.write(content)
+              print(f"已处理组件: {p}")
+
           EOF
+          git diff web/app/src/
 
       - name: 编译前端与后端 arm64 二进制
         run: |
-          cd web
-          npm install
-          npm run build
-          cd ..
+          npm --prefix web/app install
+          npm --prefix web/app run build
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o gatus-dynamic .
 
       - name: 上传构建产物
