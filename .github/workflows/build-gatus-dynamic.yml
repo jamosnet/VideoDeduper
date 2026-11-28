@@ -18,55 +18,42 @@ jobs:
           node-version: 20
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version-file: 'go.mod'
 
-      - name: 执行前端智能补丁 (将等高条改成动态高度延迟柱)
+      - name: 精确打补丁 (EndpointCard.vue 动态自适应高度柱状图)
         run: |
           python3 - << 'EOF'
-          import os, re
+          path = "web/app/src/components/EndpointCard.vue"
+          with open(path, "r", encoding="utf-8") as f:
+              content = f.read()
 
-          # Gatus 的 Vue 前端源码实际位于 web/app/src 目录
-          target_files = []
-          for root, _, files in os.walk("web/app/src"):
-              for f in files:
-                  if f.endswith(".vue"):
-                      fp = os.path.join(root, f)
-                      with open(fp, "r", encoding="utf-8") as file:
-                          c = file.read()
-                      if "results" in c and ("duration" in c or "success" in c):
-                          target_files.append(fp)
+          # 1. 给外层 flex 容器加上固定高度和底部对齐 (items-end)
+          old_parent = '<div class="flex gap-0.5">'
+          new_parent = '<div class="flex gap-0.5 items-end h-6 sm:h-8">'
+          assert old_parent in content, "未找到父容器标签"
+          content = content.replace(old_parent, new_parent, 1)
 
-          print("找到的候选组件:", target_files)
+          # 2. 去掉小方块本身的固定高度类
+          old_class = "'flex-1 h-6 sm:h-8 rounded-sm transition-all',"
+          new_class = "'flex-1 rounded-sm transition-all',"
+          assert old_class in content, "未找到固定高度class"
+          content = content.replace(old_class, new_class, 1)
 
-          for p in target_files:
-              with open(p, "r", encoding="utf-8") as file:
-                  content = file.read()
+          # 3. 保留自闭合 />，并在其前面安全注入动态高度计算 (20%~100% 按当前卡片最大耗时自适应缩放，空位为 20%)
+          old_end = '@click.stop="result && handleClick(result, $event, index)"\n            />'
+          new_end = (
+              '@click.stop="result && handleClick(result, $event, index)"\n'
+              '              :style="{ height: result ? Math.round(20 + 80 * (result.duration / (Math.max(...displayResults.map(r => r ? r.duration : 0)) || 1))) + \'%\' : \'20%\' }"\n'
+              '            />'
+          )
+          assert old_end in content, "未找到自闭合结尾标签"
+          content = content.replace(old_end, new_end, 1)
 
-              # 1. 确保父容器是底部对齐 (items-end)，这样柱子从底部往上长
-              content = content.replace("items-center", "items-end")
-
-              # 2. 匹配包含 result 循环或样式为固定高度的方块
-              # 动态高度计算：最低保底 15%（避免看不清），按耗时(ms)动态缩放，最高 100%
-              style_inject = ':style="{ height: Math.min(100, Math.max(15, Math.round((result.duration / 1000000) / 4))) + \'%\' }"'
-
-              # 查找带有 h-5, h-6, h-7 或 h-8 的元素并替换
-              def replace_height(match):
-                  tag = match.group(0)
-                  if "result" in tag or "duration" in tag:
-                      tag = re.sub(r'\bh-([0-9]+)\b', r'max-h-\1 h-full', tag)
-                      if ":style" not in tag:
-                          tag = tag.rstrip(">") + " " + style_inject + ">"
-                  return tag
-
-              # 处理带标签的情况
-              content = re.sub(r'<[a-zA-Z0-9_-]+[^>]*\bh-[0-9]+\b[^>]*>', replace_height, content)
-
-              with open(p, "w", encoding="utf-8") as file:
-                  file.write(content)
-              print(f"已处理组件: {p}")
-
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
+          print(">>> EndpointCard.vue 补丁写入成功！")
           EOF
-          git diff web/app/src/
+          git diff web/app/src/components/EndpointCard.vue
 
       - name: 编译前端与后端 arm64 二进制
         run: |
