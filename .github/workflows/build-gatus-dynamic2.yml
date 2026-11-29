@@ -1,0 +1,358 @@
+name: Build Custom Gatus (Dynamic Bars + 1-Min Chart)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取 Gatus 官方源码
+        uses: actions/checkout@v4
+        with:
+          repository: TwiN/gatus
+
+      - name: 设置 Node.js 和 Go 环境
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: 注入补丁 (后端分钟聚合表 + API + 前端动态柱与分钟折线)
+        run: |
+          python3 - << 'EOF'
+          def patch_file(path, replacements):
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+              for old, new in replacements:
+                  assert old in content, f"[{path}] 未找到匹配片段: {old[:60]!r}"
+                  content = content.replace(old, new, 1)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+              print(f"OK: {path}")
+
+          # 1. SQLite 建表: 增加 endpoint_minute_uptimes 分钟级聚合表及索引
+          patch_file("storage/store/sql/specific_sqlite.go", [(
+              "\t// Note: SQLite doesn't support DROP COLUMN in older versions, so we skip this cleanup",
+              """\t_, err = s.db.Exec(`
+          \t\tCREATE TABLE IF NOT EXISTS endpoint_minute_uptimes (
+          \t\t\tendpoint_minute_uptime_id INTEGER PRIMARY KEY,
+          \t\t\tendpoint_id               INTEGER NOT NULL REFERENCES endpoints(endpoint_id) ON DELETE CASCADE,
+          \t\t\tminute_unix_timestamp     INTEGER NOT NULL,
+          \t\t\ttotal_executions          INTEGER NOT NULL,
+          \t\t\ttotal_response_time       INTEGER NOT NULL,
+          \t\t\tUNIQUE(endpoint_id, minute_unix_timestamp)
+          \t\t)
+          \t`)
+          \tif err != nil {
+          \t\treturn err
+          \t}
+          \t_, err = s.db.Exec(`
+          \t\tCREATE INDEX IF NOT EXISTS endpoint_minute_uptimes_endpoint_id_idx ON endpoint_minute_uptimes (endpoint_id);
+          \t`)
+          \tif err != nil {
+          \t\treturn err
+          \t}
+          \t// Note: SQLite doesn't support DROP COLUMN in older versions, so we skip this cleanup"""
+          )])
+
+          # 2. Store 接口: 增加分钟级查询方法
+          patch_file("storage/store/store.go", [(
+              "\tGetHourlyAverageResponseTimeByKey(key string, from, to time.Time) (map[int64]int, error)",
+              "\tGetHourlyAverageResponseTimeByKey(key string, from, to time.Time) (map[int64]int, error)\n\n"
+              "\t// GetMinuteAverageResponseTimeByKey returns a map of minute (key) average response time in milliseconds (value) during a time range\n"
+              "\tGetMinuteAverageResponseTimeByKey(key string, from, to time.Time) (map[int64]int, error)"
+          )])
+
+          # 3. 内存 Store 实现: 兼容接口编译要求
+          patch_file("storage/store/memory/memory.go", [(
+              "// InsertEndpointResult adds the observed result for the specified endpoint into the store",
+              """// GetMinuteAverageResponseTimeByKey returns a map of minute (key) average response time in milliseconds (value) during a time range
+          func (s *Store) GetMinuteAverageResponseTimeByKey(key string, from, to time.Time) (map[int64]int, error) {
+          \tif from.After(to) {
+          \t\treturn nil, common.ErrInvalidTimeRange
+          \t}
+          \ts.RLock()
+          \tdefer s.RUnlock()
+          \tendpointStatus := s.endpointCache.GetValue(key)
+          \tif endpointStatus == nil {
+          \t\treturn nil, common.ErrEndpointNotFound
+          \t}
+          \tstatus := endpointStatus.(*endpoint.Status)
+          \ttotals := make(map[int64]int64)
+          \tcounts := make(map[int64]int64)
+          \tfor _, result := range status.Results {
+          \t\tif result.Timestamp.Before(from) || result.Timestamp.After(to) {
+          \t\t\tcontinue
+          \t\t}
+          \t\tminuteTs := result.Timestamp.Truncate(time.Minute).Unix()
+          \t\ttotals[minuteTs] += result.Duration.Milliseconds()
+          \t\tcounts[minuteTs]++
+          \t}
+          \tminuteAverageResponseTimes := make(map[int64]int, len(counts))
+          \tfor ts, count := range counts {
+          \t\tminuteAverageResponseTimes[ts] = int(totals[ts] / count)
+          \t}
+          \treturn minuteAverageResponseTimes, nil
+          }
+
+          // InsertEndpointResult adds the observed result for the specified endpoint into the store"""
+          )])
+
+          # 4. SQL Store 实现: 写入分钟聚合、自动清理48小时前旧数据、按分钟查询
+          patch_file("storage/store/sql/sql.go", [
+              (
+                  "// InsertEndpointResult adds the observed result for the specified endpoint into the store",
+                  """// GetMinuteAverageResponseTimeByKey returns a map of minute (key) average response time in milliseconds (value) during a time range
+          func (s *Store) GetMinuteAverageResponseTimeByKey(key string, from, to time.Time) (map[int64]int, error) {
+          \tif from.After(to) {
+          \t\treturn nil, common.ErrInvalidTimeRange
+          \t}
+          \ttx, err := s.db.Begin()
+          \tif err != nil {
+          \t\treturn nil, err
+          \t}
+          \tendpointID, _, _, err := s.getEndpointIDGroupAndNameByKey(tx, key)
+          \tif err != nil {
+          \t\t_ = tx.Rollback()
+          \t\treturn nil, err
+          \t}
+          \tminuteAverageResponseTimes, err := s.getEndpointMinuteAverageResponseTimes(tx, endpointID, from, to)
+          \tif err != nil {
+          \t\t_ = tx.Rollback()
+          \t\treturn nil, err
+          \t}
+          \tif err = tx.Commit(); err != nil {
+          \t\t_ = tx.Rollback()
+          \t}
+          \treturn minuteAverageResponseTimes, nil
+          }
+
+          // InsertEndpointResult adds the observed result for the specified endpoint into the store"""
+              ),
+              (
+                  "\tif err = s.updateEndpointUptime(tx, endpointID, result); err != nil {\n\t\tlogr.Errorf(\"[sql.InsertEndpointResult] Failed to update uptime for endpoint with key=%s: %s\", ep.Key(), err.Error())\n\t}",
+                  "\tif err = s.updateEndpointUptime(tx, endpointID, result); err != nil {\n\t\tlogr.Errorf(\"[sql.InsertEndpointResult] Failed to update uptime for endpoint with key=%s: %s\", ep.Key(), err.Error())\n\t}\n"
+                  "\tif err = s.updateEndpointMinuteUptime(tx, endpointID, result); err != nil {\n\t\tlogr.Errorf(\"[sql.InsertEndpointResult] Failed to update minute uptime for endpoint with key=%s: %s\", ep.Key(), err.Error())\n\t}"
+              ),
+              (
+                  "func (s *Store) getEndpointID(tx *sql.Tx, ep *endpoint.Endpoint) (int64, error) {",
+                  """func (s *Store) updateEndpointMinuteUptime(tx *sql.Tx, endpointID int64, result *endpoint.Result) error {
+          \tunixTimestampFlooredAtMinute := result.Timestamp.Truncate(time.Minute).Unix()
+          \t_, err := tx.Exec(
+          \t\t`
+          \t\t\tINSERT INTO endpoint_minute_uptimes (endpoint_id, minute_unix_timestamp, total_executions, total_response_time)
+          \t\t\tVALUES ($1, $2, $3, $4)
+          \t\t\tON CONFLICT(endpoint_id, minute_unix_timestamp) DO UPDATE SET
+          \t\t\t\ttotal_executions = excluded.total_executions + endpoint_minute_uptimes.total_executions,
+          \t\t\t\ttotal_response_time = excluded.total_response_time + endpoint_minute_uptimes.total_response_time
+          \t\t`,
+          \t\tendpointID,
+          \t\tunixTimestampFlooredAtMinute,
+          \t\t1,
+          \t\tresult.Duration.Milliseconds(),
+          \t)
+          \tif err != nil {
+          \t\treturn err
+          \t}
+          \t_, _ = tx.Exec("DELETE FROM endpoint_minute_uptimes WHERE endpoint_id = $1 AND minute_unix_timestamp < $2", endpointID, result.Timestamp.Add(-48*time.Hour).Unix())
+          \treturn nil
+          }
+
+          func (s *Store) getEndpointMinuteAverageResponseTimes(tx *sql.Tx, endpointID int64, from, to time.Time) (map[int64]int, error) {
+          \trows, err := tx.Query(
+          \t\t`
+          \t\t\tSELECT minute_unix_timestamp, total_executions, total_response_time
+          \t\t\tFROM endpoint_minute_uptimes
+          \t\t\tWHERE endpoint_id = $1
+          \t\t\t\tAND total_executions > 0
+          \t\t\t\tAND minute_unix_timestamp >= $2
+          \t\t\t\tAND minute_unix_timestamp <= $3
+          \t\t`,
+          \t\tendpointID,
+          \t\tfrom.Unix(),
+          \t\tto.Unix(),
+          \t)
+          \tif err != nil {
+          \t\treturn nil, err
+          \t}
+          \tdefer rows.Close()
+          \tvar totalExecutions, totalResponseTime int
+          \tvar unixTimestampFlooredAtMinute int64
+          \tminuteAverageResponseTimes := make(map[int64]int)
+          \tfor rows.Next() {
+          \t\t_ = rows.Scan(&unixTimestampFlooredAtMinute, &totalExecutions, &totalResponseTime)
+          \t\tminuteAverageResponseTimes[unixTimestampFlooredAtMinute] = int(float64(totalResponseTime) / float64(totalExecutions))
+          \t}
+          \treturn minuteAverageResponseTimes, nil
+          }
+
+          func (s *Store) getEndpointID(tx *sql.Tx, ep *endpoint.Endpoint) (int64, error) {"""
+              )
+          ])
+
+          # 5. API 层: 1h 与 24h 走分钟级查询 (不补假0平线)，7d 与 30d 走小时级查询
+          with open("api/chart.go", "r", encoding="utf-8") as f:
+              chart_src = f.read()
+          idx = chart_src.find("func ResponseTimeHistory(c *fiber.Ctx) error {")
+          assert idx != -1, "[api/chart.go] 未找到 ResponseTimeHistory"
+          new_history_fn = """func ResponseTimeHistory(c *fiber.Ctx) error {
+          \tduration := c.Params("duration")
+          \tvar from time.Time
+          \tisMinute := false
+          \tswitch duration {
+          \tcase "30d":
+          \t\tfrom = time.Now().Truncate(time.Hour).Add(-30 * 24 * time.Hour)
+          \tcase "7d":
+          \t\tfrom = time.Now().Truncate(time.Hour).Add(-7 * 24 * time.Hour)
+          \tcase "24h":
+          \t\tfrom = time.Now().Truncate(time.Minute).Add(-24 * time.Hour)
+          \t\tisMinute = true
+          \tcase "1h":
+          \t\tfrom = time.Now().Truncate(time.Minute).Add(-1 * time.Hour)
+          \t\tisMinute = true
+          \tdefault:
+          \t\treturn c.Status(400).SendString("Durations supported: 30d, 7d, 24h, 1h")
+          \t}
+          \tendpointKey, err := url.QueryUnescape(c.Params("key"))
+          \tif err != nil {
+          \t\treturn c.Status(400).SendString("invalid key encoding")
+          \t}
+          \tif isMinute {
+          \t\tminuteAverageResponseTime, err := store.Get().GetMinuteAverageResponseTimeByKey(endpointKey, from, time.Now())
+          \t\tif err != nil {
+          \t\t\tif errors.Is(err, common.ErrEndpointNotFound) {
+          \t\t\t\treturn c.Status(404).SendString(err.Error())
+          \t\t\t}
+          \t\t\tif errors.Is(err, common.ErrInvalidTimeRange) {
+          \t\t\t\treturn c.Status(400).SendString(err.Error())
+          \t\t\t}
+          \t\t\treturn c.Status(500).SendString(err.Error())
+          \t\t}
+          \t\tif len(minuteAverageResponseTime) == 0 {
+          \t\t\treturn c.Status(200).JSON(map[string]interface{}{
+          \t\t\t\t"timestamps": []int64{},
+          \t\t\t\t"values":     []int{},
+          \t\t\t})
+          \t\t}
+          \t\tminuteTimestamps := make([]int64, 0, len(minuteAverageResponseTime))
+          \t\tfor minuteTimestamp := range minuteAverageResponseTime {
+          \t\t\tminuteTimestamps = append(minuteTimestamps, minuteTimestamp)
+          \t\t}
+          \t\tsort.Slice(minuteTimestamps, func(i, j int) bool { return minuteTimestamps[i] < minuteTimestamps[j] })
+          \t\ttimestamps := make([]int64, 0, len(minuteTimestamps))
+          \t\tvalues := make([]int, 0, len(minuteTimestamps))
+          \t\tfor _, ts := range minuteTimestamps {
+          \t\t\ttimestamps = append(timestamps, ts*1000)
+          \t\t\tvalues = append(values, minuteAverageResponseTime[ts])
+          \t\t}
+          \t\treturn c.Status(http.StatusOK).JSON(map[string]interface{}{
+          \t\t\t"timestamps": timestamps,
+          \t\t\t"values":     values,
+          \t\t})
+          \t}
+          \thourlyAverageResponseTime, err := store.Get().GetHourlyAverageResponseTimeByKey(endpointKey, from, time.Now())
+          \tif err != nil {
+          \t\tif errors.Is(err, common.ErrEndpointNotFound) {
+          \t\t\treturn c.Status(404).SendString(err.Error())
+          \t\t}
+          \t\tif errors.Is(err, common.ErrInvalidTimeRange) {
+          \t\t\treturn c.Status(400).SendString(err.Error())
+          \t\t}
+          \t\treturn c.Status(500).SendString(err.Error())
+          \t}
+          \tif len(hourlyAverageResponseTime) == 0 {
+          \t\treturn c.Status(200).JSON(map[string]interface{}{
+          \t\t\t"timestamps": []int64{},
+          \t\t\t"values":     []int{},
+          \t\t})
+          \t}
+          \thourlyTimestamps := make([]int, 0, len(hourlyAverageResponseTime))
+          \tearliestTimestamp := int64(0)
+          \tfor hourlyTimestamp := range hourlyAverageResponseTime {
+          \t\thourlyTimestamps = append(hourlyTimestamps, int(hourlyTimestamp))
+          \t\tif earliestTimestamp == 0 || hourlyTimestamp < earliestTimestamp {
+          \t\t\tearliestTimestamp = hourlyTimestamp
+          \t\t}
+          \t}
+          \tfor earliestTimestamp > from.Unix() {
+          \t\tearliestTimestamp -= int64(time.Hour.Seconds())
+          \t\thourlyTimestamps = append(hourlyTimestamps, int(earliestTimestamp))
+          \t}
+          \tsort.Ints(hourlyTimestamps)
+          \ttimestamps := make([]int64, 0, len(hourlyTimestamps))
+          \tvalues := make([]int, 0, len(hourlyTimestamps))
+          \tfor _, hourlyTimestamp := range hourlyTimestamps {
+          \t\ttimestamp := int64(hourlyTimestamp)
+          \t\taverageResponseTime := hourlyAverageResponseTime[timestamp]
+          \t\ttimestamps = append(timestamps, timestamp*1000)
+          \t\tvalues = append(values, averageResponseTime)
+          \t}
+          \treturn c.Status(http.StatusOK).JSON(map[string]interface{}{
+          \t\t"timestamps": timestamps,
+          \t\t"values":     values,
+          \t})
+          }
+          """
+          with open("api/chart.go", "w", encoding="utf-8") as f:
+              f.write(chart_src[:idx] + new_history_fn)
+          print("OK: api/chart.go")
+
+          # 6. 前端折线图组件: 支持 1h，优化大量数据点时的圆点半径与时间轴显示
+          patch_file("web/app/src/components/ResponseTimeChart.vue", [
+              (
+                  "validator: (value) => ['24h', '7d', '30d'].includes(value)",
+                  "validator: (value) => ['1h', '24h', '7d', '30d'].includes(value)"
+              ),
+              (
+                  "  switch (props.duration) {\n    case '24h':",
+                  "  switch (props.duration) {\n    case '1h':\n      fromTime = new Date(now.getTime() - 60 * 60 * 1000)\n      break\n    case '24h':"
+              ),
+              (
+                  "      borderWidth: 2,\n      pointRadius: 2,\n      pointHoverRadius: 4,",
+                  "      borderWidth: timestamps.value.length > 100 ? 1.5 : 2,\n      pointRadius: timestamps.value.length > 100 ? 0 : 2,\n      pointHitRadius: 6,\n      pointHoverRadius: 4,"
+              ),
+              (
+                  "          unit: props.duration === '24h' ? 'hour' : props.duration === '7d' ? 'day' : 'day',\n          displayFormats: {\n            hour: 'MMM d, ha',\n            day: 'MMM d'\n          }",
+                  "          unit: props.duration === '1h' ? 'minute' : props.duration === '24h' ? 'hour' : 'day',\n          displayFormats: {\n            minute: 'HH:mm',\n            hour: 'MMM d, HH:mm',\n            day: 'MMM d'\n          }"
+              )
+          ])
+
+          # 7. 前端详情页下拉框: 添加 1 hour 选项
+          patch_file("web/app/src/views/EndpointDetails.vue", [(
+              '<option value="24h">24 hours</option>',
+              '<option value="1h">1 hour</option>\n                    <option value="24h">24 hours</option>'
+          )])
+
+          # 8. 保留之前的 EndpointCard.vue 动态高度柱状图补丁
+          patch_file("web/app/src/components/EndpointCard.vue", [
+              (
+                  '<div class="flex gap-0.5">',
+                  '<div class="flex gap-0.5 items-end h-6 sm:h-8">'
+              ),
+              (
+                  "'flex-1 h-6 sm:h-8 rounded-sm transition-all',",
+                  "'flex-1 rounded-sm transition-all',"
+              ),
+              (
+                  '@click.stop="result && handleClick(result, $event, index)"\n            />',
+                  '@click.stop="result && handleClick(result, $event, index)"\n'
+                  '              :style="{ height: result ? Math.round(20 + 80 * (result.duration / (Math.max(...displayResults.map(r => r ? r.duration : 0)) || 1))) + \'%\' : \'20%\' }"\n'
+                  '            />'
+              )
+          ])
+          EOF
+
+      - name: 编译前端与后端 arm64 二进制
+        run: |
+          npm --prefix web/app install
+          npm --prefix web/app run build
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o gatus-custom .
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: gatus-custom-arm64
+          path: ./gatus-custom
